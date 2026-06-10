@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -51,6 +52,7 @@ func (s *WorkflowResetWithChildSuite) SetupTest() {
 	s.FunctionalTestBase.SetupTest()
 	s.SdkWorker().RegisterWorkflow(s.WorkflowWithChildren)
 	s.SdkWorker().RegisterWorkflow(s.WorkflowWithWaitingChild)
+	s.SdkWorker().RegisterWorkflow(s.WorkflowFailsAfterChildStartedThenWaitsOnReset)
 	s.SdkWorker().RegisterWorkflow(child)
 	s.SdkWorker().RegisterWorkflow(s.waitingChild)
 	s.SdkWorker().RegisterActivity(simpleActivity)
@@ -659,6 +661,89 @@ func (s *WorkflowResetWithChildSuite) TestResetWithChild_AfterChildCompletes() {
 	s.NoError(err)
 }
 
+// This is a regression test for the case where a child completion is reported
+// after the original parent has already closed, but before the parent is reset.
+// The current server drops that child completion as "parent gone", and reset
+// does not synthesize the missing ChildWorkflowExecutionCompleted event from
+// the already-completed child run.
+func (s *WorkflowResetWithChildSuite) TestResetWithChild_ChildCompletesAfterParentFailedBeforeReset() {
+	wfID := "reset-workflow-child-completes-after-parent-failed"
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	options := s.startWorkflowOptions(wfID)
+	firstRun, err := s.SdkClient().ExecuteWorkflow(
+		ctx,
+		options,
+		s.WorkflowFailsAfterChildStartedThenWaitsOnReset,
+	)
+	s.Require().NoError(err)
+
+	var initialChildExecutions []*commonpb.WorkflowExecution
+	var resetWorkflowTaskCompletedEventID int64
+	s.Eventually(func() bool {
+		initialChildExecutions = s.getChildWFIDsFromHistory(ctx, wfID, firstRun.GetRunID())
+		if len(initialChildExecutions) != 1 {
+			return false
+		}
+		resetWorkflowTaskCompletedEventID = s.getWorkflowTaskFinishEventIdAfterChildInit(
+			ctx,
+			wfID,
+			firstRun.GetRunID(),
+			initialChildExecutions[0].WorkflowId,
+		)
+		return resetWorkflowTaskCompletedEventID != 0
+	}, 5*time.Second, 100*time.Millisecond)
+
+	var originalResult string
+	err = firstRun.Get(ctx, &originalResult)
+	s.Require().ErrorContains(err, "parent failed after child started")
+
+	err = s.SdkClient().SignalWorkflow(
+		context.Background(),
+		initialChildExecutions[0].WorkflowId,
+		initialChildExecutions[0].RunId,
+		"continue",
+		"",
+	)
+	s.Require().NoError(err)
+
+	s.Eventually(func() bool {
+		descResp, err := s.SdkClient().DescribeWorkflowExecution(
+			ctx,
+			initialChildExecutions[0].WorkflowId,
+			initialChildExecutions[0].RunId,
+		)
+		return err == nil &&
+			descResp.GetWorkflowExecutionInfo().GetStatus() == enumspb.WORKFLOW_EXECUTION_STATUS_COMPLETED
+	}, 5*time.Second, 100*time.Millisecond)
+
+	// Give the child's close transfer task time to report to the already-closed
+	// parent. The parent should not record the completion because it is closed.
+	s.Never(func() bool {
+		return s.hasChildWorkflowCompletedEvent(ctx, wfID, firstRun.GetRunID(), initialChildExecutions[0].WorkflowId)
+	}, time.Second, 100*time.Millisecond)
+
+	resp, err := s.SdkClient().ResetWorkflowExecution(context.Background(), &workflowservice.ResetWorkflowExecutionRequest{
+		Namespace: s.Namespace().String(),
+		WorkflowExecution: &commonpb.WorkflowExecution{
+			WorkflowId: wfID,
+			RunId:      firstRun.GetRunID(),
+		},
+		Reason:                    "integration test",
+		RequestId:                 "reset-request-after-child-completed",
+		WorkflowTaskFinishEventId: resetWorkflowTaskCompletedEventID,
+	})
+	s.Require().NoError(err)
+
+	resetCtx, resetCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer resetCancel()
+	var resultAfterReset string
+	err = s.SdkClient().GetWorkflow(resetCtx, wfID, resp.GetRunId()).Get(resetCtx, &resultAfterReset)
+	s.Require().NoError(err)
+	s.Equal("hello child", resultAfterReset)
+}
+
 // 3.c Reset point is after the child init and the child terminated at the time of reset.
 func (s *WorkflowResetWithChildSuite) TestResetWithChild_AfterChildTerminated() {
 	wfID := "reset-workflow-with-child-after-child-terminates"
@@ -787,6 +872,34 @@ func (s *WorkflowResetWithChildSuite) WorkflowWithWaitingChild(ctx workflow.Cont
 	return result, err
 }
 
+func (s *WorkflowResetWithChildSuite) WorkflowFailsAfterChildStartedThenWaitsOnReset(ctx workflow.Context) (string, error) {
+	childCtx := workflow.WithChildOptions(ctx, workflow.ChildWorkflowOptions{
+		ParentClosePolicy: enumspb.PARENT_CLOSE_POLICY_ABANDON,
+	})
+	childFuture := workflow.ExecuteChildWorkflow(childCtx, s.waitingChild, "hello child")
+
+	var childExecution workflow.Execution
+	if err := childFuture.GetChildWorkflowExecution().Get(ctx, &childExecution); err != nil {
+		return "", err
+	}
+
+	timerCtx, cancelTimer := workflow.WithCancel(ctx)
+	failTimer := workflow.NewTimer(timerCtx, 200*time.Millisecond)
+
+	info := workflow.GetInfo(ctx)
+	if info.WorkflowExecution.RunID != info.OriginalRunID {
+		cancelTimer()
+		var result string
+		err := childFuture.Get(ctx, &result)
+		return result, err
+	}
+
+	if err := failTimer.Get(ctx, nil); err != nil {
+		return "", err
+	}
+	return "", errors.New("parent failed after child started")
+}
+
 func child(ctx workflow.Context, arg string, mustFail bool) (string, error) {
 	var result string
 	ctx = workflow.WithActivityOptions(ctx, defaultActivityOptions())
@@ -880,6 +993,23 @@ func (s *WorkflowResetWithChildSuite) getChildWFIDsFromHistory(ctx context.Conte
 		}
 	}
 	return childExecutions
+}
+
+func (s *WorkflowResetWithChildSuite) hasChildWorkflowCompletedEvent(ctx context.Context, wfID string, runID string, childID string) bool {
+	iter := s.SdkClient().GetWorkflowHistory(ctx, wfID, runID, false, enumspb.HISTORY_EVENT_FILTER_TYPE_ALL_EVENT)
+	for iter.HasNext() {
+		event, err := iter.Next()
+		if err != nil {
+			return false
+		}
+		if event.GetEventType() != enumspb.EVENT_TYPE_CHILD_WORKFLOW_EXECUTION_COMPLETED {
+			continue
+		}
+		if event.GetChildWorkflowExecutionCompletedEventAttributes().GetWorkflowExecution().GetWorkflowId() == childID {
+			return true
+		}
+	}
+	return false
 }
 
 // verifyReusePolicy checks if a given workflow was started with REJECT_DUPLICATE
